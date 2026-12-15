@@ -43,7 +43,7 @@ npm start
 
 ## CI/CD
 
-GitHub Actions runs `npm ci`, TypeScript typechecking, the production build, and mocked Cloudflare integration tests on pushes and pull requests. The Render Blueprint sets `autoDeployTrigger: checksPass`, so the linked SOHAM web service deploys changes only after repository CI checks pass. Keep the Render service linked to the `main` branch and sync the Blueprint in Render for this deployment policy to take effect.
+GitHub Actions runs `npm ci`, TypeScript typechecking, the production build, the offline regression suites, and the private-table RLS migration against a real Postgres service on pushes and pull requests. The workflow definition is `.github/workflows/ci.yml` at the repository root, because Actions only reads the root `.github/workflows/`; in the unified soham-unified repository the equivalent path-filtered workflow lives at the repository root as `.github/workflows/server.yml` with `working-directory: server`, and the two copies are kept in sync. The Render Blueprint sets `autoDeployTrigger: checksPass`, so the linked SOHAM web service deploys changes only after repository CI checks pass. Keep the Render service linked to the `main` branch and sync the Blueprint in Render for this deployment policy to take effect.
 
 ## Main endpoints
 

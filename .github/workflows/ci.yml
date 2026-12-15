@@ -1,3 +1,10 @@
+# ─────────────────────────────────────────────────────────────────────────────
+# GitHub Actions reads `.github/workflows/` at the repository root only. In the
+# unified soham-unified repository this directory lives at `server/`, so the
+# canonical, path-filtered definition there is `/.github/workflows/server.yml` —
+# edit that one and keep the two in sync. When this directory is itself the
+# repository root (the standalone SOHAM-backend repo), Actions runs this file.
+# ─────────────────────────────────────────────────────────────────────────────
 name: CI
 
 on:
@@ -20,10 +27,10 @@ jobs:
     timeout-minutes: 15
     steps:
       - name: Check out repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v5
 
       - name: Set up Node.js
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@v5
         with:
           node-version: 20
           cache: npm
@@ -45,6 +52,12 @@ jobs:
 
       - name: Run token-detector and fallback checks
         run: npm run test:token-fallback
+
+      - name: Run agent planner/executor checks
+        run: npm run test:agent
+
+      - name: Run YouTube playback checks
+        run: npm run test:youtube
 
       - name: Run Pinecone and RAG checks (mocked)
         run: npm run test:pinecone
@@ -77,7 +90,7 @@ jobs:
           --health-timeout 5s
           --health-retries 10
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
       - name: Verify lockdown against a permissive-policy fixture
         run: |
           set -o pipefail
