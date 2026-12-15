@@ -21,6 +21,18 @@ export interface ConversationContext {
 }
 
 /**
+ * What an extraction run produced, including the memories themselves.
+ *
+ * The count alone was all `extractAndStore` returned, so a caller could not
+ * show or mirror what was learned without a second read. The browser keeps an
+ * offline copy in IndexedDB and needs the text for it.
+ */
+export interface ExtractedMemories {
+  count: number;
+  memories: Array<{ content: string; category: string }>;
+}
+
+/**
  * Memory Extraction Service for SOHAM
  */
 export class MemoryExtractionService {
@@ -31,6 +43,16 @@ export class MemoryExtractionService {
    * This runs asynchronously and doesn't block the response
    */
   async extractAndStore(context: ConversationContext): Promise<number> {
+    const { count } = await this.extractAndStoreDetailed(context);
+    return count;
+  }
+
+  /**
+   * Extract and store memories, reporting what was stored as well as how many.
+   *
+   * Additive: `extractAndStore` still returns the number its callers expect.
+   */
+  async extractAndStoreDetailed(context: ConversationContext): Promise<ExtractedMemories> {
     try {
       console.log('[Memory Extraction] Processing conversation for user:', context.userId);
 
@@ -42,13 +64,14 @@ export class MemoryExtractionService {
 
       if (memories.length === 0) {
         console.log('[Memory Extraction] No important memories found');
-        return 0;
+        return { count: 0, memories: [] };
       }
 
       console.log(`[Memory Extraction] Extracted ${memories.length} memories`);
 
       // Store each memory with metadata
       let storedCount = 0;
+      const stored: Array<{ content: string; category: string }> = [];
       for (const memoryContent of memories) {
         try {
           // Classify memory type
@@ -68,6 +91,8 @@ export class MemoryExtractionService {
           });
 
           storedCount++;
+          // Lower-case the enum so clients do not need to know its casing.
+          stored.push({ content: memoryContent, category: category.toLowerCase() });
           console.log(`[Memory Extraction] Stored: ${memoryContent.substring(0, 60)}...`);
         } catch (error) {
           console.error('[Memory Extraction] Failed to store memory:', error);
@@ -88,10 +113,10 @@ export class MemoryExtractionService {
         console.warn('[Memory Extraction] Profile update failed:', profileErr);
       }
 
-      return storedCount;
+      return { count: storedCount, memories: stored };
     } catch (error) {
       console.error('[Memory Extraction] Failed:', error);
-      return 0;
+      return { count: 0, memories: [] };
     }
   }
 
