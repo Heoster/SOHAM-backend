@@ -10,8 +10,14 @@
   tokens are checked with the configured project's Auth `/user` endpoint.
 - `userId` is derived only from the verified token. Conflicting body, query,
   route-path and multipart user IDs return 403. Missing/invalid identity returns
-  401 before private reads/writes. Authentication outages fail closed — see
-  "401 versus 503" below for why they are reported separately.
+  401 before private reads/writes, and authentication outages fail closed there
+  too — see "401 versus 503" and "Degrading instead of going dark" below.
+- A stateless request (chat, the tools, image and voice) never fails because
+  identity could not be checked: it is served **anonymously** instead, with no
+  `verifiedUserId`, and the reply is marked `degradedLayers: ['identity']`. That
+  grants strictly less access than the caller asked for. Anything private — the
+  `/memory` and `/documents` routes, or a request that claims a `userId` — still
+  fails closed.
 - Anonymous chat without a claimed user ID remains stateless. It has no private
   memory, profile, documents or history. Private-memory storage requires the
   backend-only `SUPABASE_SERVICE_ROLE_KEY`, not the public anon key.
@@ -61,6 +67,31 @@ A request answered with 503 never sets `verifiedUserId`, so no private read or
 write happens on that path. The failure reason is logged (`User identity
 rejected` / `User identity unavailable`) with the request path and id; the token
 itself is never logged. `test-user-isolation` asserts all of the above.
+
+## Degrading instead of going dark
+
+An unverifiable token used to take the whole product down with it: the browser
+sends a token on every call once someone is signed in, so a verifier that could
+not be reached answered `401`/`503` for chat as well as for private data. A
+deployment whose identity configuration was wrong — for example a Firebase
+token checked against an unreachable Supabase project — could not chat at all,
+even though chat needs no identity to work.
+
+So verification failure is now handled in two ways:
+
+| The request... | Result |
+| --- | --- |
+| is stateless (`/chat`, `/chat/stream`, `/chat/personality`, `/ai/*`, `/image/*`, `/voice/*`) and claims no `userId` | **served anonymously**: 200, `verifiedUserId` unset, nothing owner-scoped read or written. The answer carries `degradedLayers: ['identity']`, and the UI says the reply skipped the user's memory and history |
+| is private (`/memory/*`, `/documents/*`) | `401 INVALID_USER_TOKEN`, or `503 IDENTITY_UNAVAILABLE` when the verifier is unreachable |
+| claims a `userId` anywhere (body, query, route) | `401`/`503` — a claim cannot be honoured without proof, and silently serving a *different* (anonymous) caller would be its own kind of wrong |
+| touches `/memory/knowledge*` | `403 SHARED_KNOWLEDGE_QUARANTINED`, unchanged |
+
+What makes this safe rather than a weakening: the identity is *dropped*, never
+assumed, and the anonymous path is the one that already exists for signed-out
+visitors. `persistSohamMemory` and the memory extractor return early without a
+`userId`, so a degraded turn writes nothing for anybody. `test-user-isolation`
+asserts that a degraded `/chat/stream` call gets no stored history, reports the
+`identity` layer, and persists nothing for a user.
 
 ## Required deployment / frontend work
 

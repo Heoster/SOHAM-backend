@@ -274,6 +274,9 @@ export async function chatHandler(req: Request, res: Response): Promise<void> {
       currentDateTime: agentContext.currentDateTime,
       responseTime: `${Date.now() - startTime}ms`,
       timestamp: new Date().toISOString(),
+      // Same notice the stream sends: this answer skipped the caller's own
+      // memory and history because their sign-in could not be verified.
+      ...(req.identityDegraded ? { degradedLayers: ['identity'] } : {}),
     });
 
   } catch (error) {

@@ -405,6 +405,16 @@ export async function chatStreamHandler(req: Request, res: Response): Promise<vo
 
     if (clientGone) { sseEnd(res); return; }
 
+    /*
+     * An unverified sign-in means this answer was written without the user's
+     * own memory and history — `verifiedUserId` is empty, so every
+     * owner-scoped read was skipped. Say so instead of letting the reply look
+     * as if SOHAM had forgotten them.
+     */
+    const degradedLayers = req.identityDegraded
+      ? [...agentContext.degradedLayers, 'identity']
+      : agentContext.degradedLayers;
+
     sseWrite(res, {
       type: 'done',
       modelUsed,
@@ -412,7 +422,7 @@ export async function chatStreamHandler(req: Request, res: Response): Promise<vo
       agentTools: agentContext.agentTools,        // [] when the planner chose no tools / regex fallback
       agentPlannedBy: agentContext.agentPlannedBy, // 'model' | 'fallback'
       responseTime: `${Date.now() - startTime}ms`,
-      ...(agentContext.degradedLayers.length > 0 && { degradedLayers: agentContext.degradedLayers }),
+      ...(degradedLayers.length > 0 && { degradedLayers }),
     });
     sseEnd(res);
 

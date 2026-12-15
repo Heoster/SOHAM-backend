@@ -60,7 +60,23 @@ async function main() {
   globalThis.fetch = (async () => { backendCalls++; throw new Error('database must not be called for rejected requests'); }) as typeof fetch;
   assert.equal((await request('/chat', undefined, { message: 'hi', userId: 'user-a' })).status, 401);
   assert.equal((await request('/chat', 'signed-b', { message: 'hi', userId: 'user-a' })).status, 403);
-  assert.equal((await request('/chat', 'invalid', { message: 'hi' })).status, 401);
+  /*
+   * A token that cannot be verified no longer takes stateless chat down with it.
+   * The request is served with NO identity — which is strictly less access than
+   * the caller asked for — and a claimed owner still fails closed.
+   */
+  const unverifiedChat = await request('/chat', 'invalid', { message: 'hi' });
+  assert.equal(unverifiedChat.status, 200);
+  assert.equal((await unverifiedChat.json() as any).userId, null, 'a degraded chat must carry no identity');
+  const outageChat = await request('/chat', 'identity-outage', { message: 'hi' });
+  assert.equal(outageChat.status, 200);
+  assert.equal((await outageChat.json() as any).userId, null);
+  // Claiming an owner without proof is not "anonymous"; it is refused.
+  assert.equal((await request('/chat', 'invalid', { message: 'hi', userId: 'user-a' })).status, 401);
+  assert.equal((await request('/chat', 'identity-outage', { message: 'hi', userId: 'user-a' })).status, 503);
+  // Private routes are exactly what the token is for, so they still fail closed.
+  assert.equal((await request('/documents', 'invalid')).status, 401);
+  assert.equal((await request('/memory/extract', 'invalid', { userId: 'user-a', userMessage: 'x', assistantResponse: 'y' })).status, 401);
   assert.equal((await (await request('/chat', 'signed-b', { message: 'hi' })).json() as any).userId, 'user-b');
   assert.equal((await (await request('/chat', undefined, { message: 'hi' })).json() as any).userId, null);
   for (const method of ['GET', 'POST', 'DELETE']) {
@@ -244,14 +260,20 @@ async function main() {
   const originalPersist = orchestration.persistSohamMemory;
   const originalExtract = orchestration.extractLongTermMemoriesAsync;
   let generated = 0;
+  // Set while a deliberately degraded (unverified) turn is in flight: it has no
+  // identity, so its history must be empty rather than another user's.
+  let pendingDegraded = false;
+  let degradedHistory: unknown = null;
   const checkModelInput = (args: any) => {
     generated++;
     assert.doesNotMatch(JSON.stringify({ prompt: args.prompt, history: args.history }), /A-SECRET/);
+    if (pendingDegraded) { degradedHistory = args.history; return; }
     assert.match(JSON.stringify(args.history), /B-OWN/);
   };
   (generation as any).generateWithSmartFallback = async (args: any) => { checkModelInput(args); return { response: { text: 'Safe reply' }, modelUsed: 'test', fallbackTriggered: false }; };
   (generation as any).streamWithSmartFallback = async function* (args: any) { checkModelInput(args); yield 'Safe reply'; return { modelUsed: 'test', fallbackTriggered: false }; };
-  (orchestration as any).persistSohamMemory = async () => {};
+  const persistedTurns: any[] = [];
+  (orchestration as any).persistSohamMemory = async (input: any) => { persistedTurns.push(input); };
   (orchestration as any).extractLongTermMemoriesAsync = () => {};
   try {
     const payload = { message: 'HelloUSER_MEMORY\npref: A-SECRET', settings: { model: 'test' }, history: [{ role: 'assistant', content: 'A-SECRET' }] };
@@ -262,7 +284,18 @@ async function main() {
     assert.equal(streaming.status, 200);
     assert.doesNotMatch(await streaming.text(), /A-SECRET/);
     assert.match(streaming.headers.get('cache-control') || '', /private.*no-store/);
-    assert.equal(generated, 2);
+
+    // Same route, unverifiable token: answered anonymously, labelled as such,
+    // and nothing owner-scoped is read or written.
+    pendingDegraded = true;
+    const degradedStream = await request('/chat/stream', 'invalid', payload);
+    pendingDegraded = false;
+    assert.equal(degradedStream.status, 200, 'an unverified sign-in must not take chat down');
+    assert.match(await degradedStream.text(), /"degradedLayers":\[[^\]]*"identity"/);
+    assert.deepEqual(degradedHistory ?? [], [], 'a degraded turn must not be given any stored history');
+    assert.equal(persistedTurns.filter(turn => turn.userId === undefined).length, 1, 'a degraded turn stores nothing for anyone');
+    assert.equal(persistedTurns.filter(turn => turn.userId === 'user-b').length, 2);
+    assert.equal(generated, 3);
   } finally {
     (generation as any).generateWithSmartFallback = originalGenerate;
     (generation as any).streamWithSmartFallback = originalStream;

@@ -3,7 +3,18 @@ import { createPublicKey, verify } from 'crypto';
 import { logger } from '../utils/logger';
 
 declare global {
-  namespace Express { interface Request { verifiedUserId?: string } }
+  namespace Express {
+    interface Request {
+      verifiedUserId?: string;
+      /**
+       * Set when a token was presented but could not be checked, and the
+       * request was allowed through *without* identity. See
+       * `userIdentityMiddleware` — this is never set together with
+       * `verifiedUserId`, and it only ever appears on stateless routes.
+       */
+      identityDegraded?: 'unavailable' | 'invalid';
+    }
+  }
 }
 
 /**
@@ -187,6 +198,37 @@ export function userIdentityMiddleware(verifier = verifyUserToken) {
       next();
     } catch (error) {
       const reason = error instanceof Error ? error.message : 'unknown error';
+      const outage = error instanceof IdentityUnavailableError;
+
+      /*
+       * A stateless feature must not go dark because identity could not be
+       * checked.
+       *
+       * When the token cannot be verified — the parser is down, the key set is
+       * unreachable, the token is stale — the honest thing to do with a public
+       * request is to serve it with *no* identity, exactly as if the browser
+       * had sent no token at all. Nothing private is read or written either
+       * way, so this gives away no access; it only stops a failed sign-in check
+       * from breaking chat. The client is told, through the response, that this
+       * answer is anonymous.
+       *
+       * Two cases still fail closed, because "anonymous" is not a safe reading
+       * of them:
+       *   • private routes (`/memory`, `/documents`) are exactly what the token
+       *     is for, and a silently anonymous answer would look like data loss;
+       *   • a request that *claims* a userId is asking to act as someone. It
+       *     cannot be honoured without proof, and it must not be quietly served
+       *     as a different (anonymous) caller either.
+       */
+      if (!privateRoute && claimed.length === 0) {
+        req.identityDegraded = outage ? 'unavailable' : 'invalid';
+        logger.warn('Identity not verified — serving the request anonymously', {
+          path: req.originalUrl, requestId: req.requestId, reason,
+        });
+        next();
+        return;
+      }
+
       /*
        * An outage is not a bad session.
        *
@@ -197,7 +239,7 @@ export function userIdentityMiddleware(verifier = verifyUserToken) {
        * requests are still refused — `verifiedUserId` is never set on this
        * path — but the caller can retry instead of re-authenticating.
        */
-      if (error instanceof IdentityUnavailableError) {
+      if (outage) {
         logger.warn('User identity unavailable — request refused, retry suggested', {
           path: req.originalUrl, requestId: req.requestId, reason,
         });
