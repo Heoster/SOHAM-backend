@@ -56,6 +56,12 @@ jobs:
       - name: Run agent planner/executor checks
         run: npm run test:agent
 
+      # Grounding is a correctness boundary, not a nicety: it decides whether a
+      # factual answer may come from model memory at all, and it guarantees a
+      # drawn chart ships with its numbers. Both are asserted here.
+      - name: Run evidence-policy and answer-completion checks
+        run: npm run test:grounding
+
       - name: Run YouTube playback checks
         run: npm run test:youtube
 

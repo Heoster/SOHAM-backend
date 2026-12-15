@@ -17,6 +17,7 @@ import { generateWithSmartFallback } from '../routing/smart-fallback';
 import { buildSohamPromptContext, persistSohamMemory, extractLongTermMemoriesAsync, triggerAutoLearnAsync } from '../core/orchestrator';
 import { getIntentDetector } from '../core/intent-detector';
 import { planToolCalls, isSohamAgentDisabled } from '../core/soham-agent';
+import { completeAnswerWithChart } from '../core/answer-completion';
 import { collectResearchSources, runToolByName } from '../tools/agent-tools';
 import { stripInjectedContext } from '../utils/clean-message';
 import { getSOHAMPipeline } from '../image/soham-image-pipeline';
@@ -215,6 +216,15 @@ export async function chatHandler(req: Request, res: Response): Promise<void> {
       }
     }
     if (!responseText) responseText = 'I had trouble generating a response — please try again.';
+
+    // A drawn chart must arrive with its numbers: if the reply names the chart
+    // but never shows the table, append it from the tool result (see
+    // core/answer-completion.ts for the exported turn this came from).
+    const completedReply = completeAnswerWithChart(responseText, agentContext.toolsUsed);
+    if (completedReply.appended) {
+      responseText = completedReply.text;
+      console.log('[Chat] Appended the chart table the answer omitted');
+    }
 
     // ── Non-blocking post-processing ────────────────────────────────────────
     persistSohamMemory({

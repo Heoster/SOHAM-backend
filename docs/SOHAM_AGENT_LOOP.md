@@ -14,16 +14,27 @@ user message (+ last 4 turns)
 │ core/soham-agent.ts│
 └───────────────────┘
         │
+        ▼            code, not a model: "may this be answered from memory?"—
+┌───────────────────┐   adds the lookup a plan (or a planner failure) omitted
+│ 2. GROUND          │   core/evidence-policy.ts · never touches artifacts
+│ withEvidencePolicy │
+└───────────────────┘
+        │
         ▼            (image_generate → image pipeline; chart → chart pipeline —
 ┌───────────────────┐   short-circuit in chat-stream / chat-impl)
-│ 2. EXECUTE         │   parallel · per-tool 30s cap · allSettled
+│ 3. EXECUTE         │   parallel · per-tool 30s cap · allSettled
 │ runToolByName()    │   output capped 2,200 chars · failures are ok:false results
 └───────────────────┘
         │
         ▼
 ┌───────────────────┐
-│ 3. SYNTHESIZE      │   streamed generation over: grounded tool context +
+│ 4. SYNTHESIZE      │   streamed generation over: grounded tool context +
 │ existing chat path │   RAG (docs, memories, profile) + live data + history
+└───────────────────┘
+        │
+        ▼            a drawn chart must arrive with its numbers —
+┌───────────────────┐   otherwise the table is appended from the tool result
+│ 5. COMPLETE        │   core/answer-completion.ts
 └───────────────────┘
 ```
 
@@ -71,6 +82,10 @@ asserts manifest ↔ runner parity forever.
   answers (it is told the data lookup failed — it will say so, not invent).
 - `memory_extract:false` from the planner skips long-term memory extraction
   for greetings/chit-chat; everything else extracts as before.
+- A planner failure ⇒ regex fallback ⇒ **the evidence policy still runs**, so a
+  dead planner never means an unsourced factual answer (see below).
+- `SOHAM_EVIDENCE_POLICY_DISABLED=1` ⇒ the policy is bypassed (plans and
+  fallbacks behave exactly as before); independent of the agent kill-switch.
 
 ## Extending
 
@@ -153,6 +168,88 @@ The planner prompt also states the two rules models get wrong: `play_video`'s
 normalizes anyway, see `docs/YOUTUBE_PLAY_TOOL.md`), and every part of a
 multi-part message needs its own step.
 
+## Tool use is not left to the model (evidence policy)
+
+Choosing tools is model work. Deciding *"may I answer this from memory?"* is
+not — a model asked that question answers **yes** about its own training data,
+and it cannot see its own cutoff. Two exported turns made the cost concrete:
+
+| turn | what happened |
+|---|---|
+| `is meerut a metro city` | no tools, no sources, 1.27 s, `groq-qwen3.8-27b`. A classification that is reclassified without an announcement, answered from recall. |
+| `Compare the population of the 5 largest Indian cities in a table and draw a chart` | `agentTools:["web_search","chart"]`, SVG + 4 sources emitted — reply was the string `Population of India's Largest Cities`. |
+
+The second one is fixed at the tail of the pipeline (see *Answer completion*).
+The first is fixed at the head, by **`core/evidence-policy.ts`**:
+`assessEvidenceNeed(message)` classifies the *message* with code and
+`withEvidencePolicy(plan, message)` completes the plan before execution.
+
+| reason | example | tool |
+|---|---|---|
+| `time-sensitive` | `latest`, `today`, `as of`, a year ≥ 2024, weather, scores, prices, news, current office holders | the matching live tool, else `web_search` |
+| `ranking-or-comparison` | `compare`, `vs`, `top 10`, `largest … cities` | `web_search` |
+| `world-quantity` | population, GDP, districts, subscribers, `how many people…` | `web_search` |
+| `administrative-status` | `is X a metro city / a district / legal / recognised` | `web_search` |
+| `claim-verification` | `is it true…`, `fact-check`, `verify`, `debunk` | `fact_check` |
+
+Deliberately **not** triggered — a policy that searches everything is as
+useless as one that searches nothing (quota, latency, snippets that bury the
+answer): greetings, arithmetic, code/debugging, explanations, creative
+writing, translation/summarising of pasted material, advice lists
+(`top 3 ways to…`), questions about SOHAM itself, and any message that is
+already pasted content to operate on. `NO_EVIDENCE_PATTERNS` in
+`core/evidence-policy.ts` is the full list; the corpus is pinned in
+`scripts/test-grounding.ts` (13 must-search, 19 must-not).
+
+Contract:
+
+- **Adds, never removes** — a plan that already carries an evidence tool
+  (`web_search`, `web_read`, `wikipedia`, `news_search`, `weather_search`,
+  `sports_search`, `finance_search`, `fact_check`) is untouched, so the
+  planner's better query (it has the conversation) always wins.
+- **Artifacts are exempt** — a plan whose every step is `chart`,
+  `image_generate` or `play_video` runs its deterministic short-circuit. Turning
+  those into research would silently replace a chart with a paragraph.
+- **Cap-safe** — evidence goes first, artifacts last; the 6-tool cap is spent on
+  the middle. An artifact is never trimmed to make room.
+- **Runs on both plan paths** — after a model plan *and* on the regex-fallback
+  path when the fallback found nothing. This matters because most of the free
+  provider pool cannot emit native tool calls: the model-planner is the only
+  route to tools, so it must not also be a single point of failure.
+- Observable: `AgentRunResult.evidenceAdded` / `evidenceReasons`, log line
+  `[Agent] Evidence policy added a lookup the plan omitted`. The tools appear in
+  `agentTools` exactly like planner-chosen ones.
+
+The planner prompt states the same rule (`PLANNER_SYSTEM`) so healthy models
+usually choose the lookup themselves — the policy is the floor, not the
+ceiling.
+
+## Answer completion (a chart ships with its numbers)
+
+`flows/chart.ts` returns `{title, tableMarkdown, imageDataUri, note}`. A
+chart-only plan streams title + table + SVG deterministically. In a **mixed**
+plan the SVG rides the `image` event while the text is synthesized — and the
+model sees the SVG only as an event, not as content. That is where the
+`Population of India's Largest Cities`-and-nothing-else reply came from.
+
+**`core/answer-completion.ts`** closes it: after the answer is final,
+`completeAnswerWithChart(text, toolsUsed)` checks for a chart artifact and for a
+markdown table in the reply (`hasMarkdownTable` requires a header line *and* a
+`|---|` delimiter row — a shell pipeline or a lone `|` is not a table). If the
+reply has no table and does not already quote the plotted values, the table is
+appended verbatim from the tool result (title only if the reply didn't name it,
+plus the chart's note). The suffix is streamed as one `token` event so the
+client and the persisted message stay identical; the JSON route applies the same
+function.
+
+Untouched when there is no chart, when a table is already present, and when the
+model listed the numbers in prose. `EVIDENCE_RULES` additionally tells the model
+that the numbers belong in the reply, so the append is the safety net, not the
+plan.
+
+Regression: `npm run test:grounding` (policy corpus, plan completion, cap
+behaviour, answer completion, prompt promise) — wired into `server.yml`.
+
 ## Grounding rules the prompt always carries
 
 `EVIDENCE_RULES` (`core/orchestrator.ts`) is the first context block of every
@@ -164,5 +261,8 @@ rules for live data it now says:
 - **A failed `play_video` means playback did NOT start** — say that plainly and
   offer the search link; never write “Playing …” or name a video that was not
   resolved.
+- **A drawn chart's numbers belong in the reply** as a markdown table — a chart
+  without its table is an unsupported picture.
 
-Regression: `npm run test:agent` (plan completion + rule presence).
+Regression: `npm run test:agent` (plan completion + rule presence) and
+`npm run test:grounding` (table rule presence).

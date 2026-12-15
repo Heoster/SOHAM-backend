@@ -27,6 +27,7 @@ import {
 } from '../core/orchestrator';
 import { getIntentDetector } from '../core/intent-detector';
 import { planToolCalls, isSohamAgentDisabled } from '../core/soham-agent';
+import { chartCompletionSuffix, completeAnswerWithChart } from '../core/answer-completion';
 import { collectResearchSources, runToolByName } from '../tools/agent-tools';
 import { getSOHAMPipeline } from '../image/soham-image-pipeline';
 import { buildSystemPrompt } from './system-prompt';
@@ -401,6 +402,20 @@ export async function chatStreamHandler(req: Request, res: Response): Promise<vo
       if (meta.toolsUsed?.length) {
         sseWrite(res, { type: 'tools', toolsUsed: meta.toolsUsed });
       }
+    }
+
+    /*
+     * Deterministic completion for a mixed plan: a drawn chart must bring its
+     * numbers with it. The synthesis model sees the SVG only as an event, so a
+     * reply that names the chart but never shows the table is the documented
+     * failure mode — append it from the tool result instead of trusting prose.
+     */
+    const completed = completeAnswerWithChart(fullText, agentContext.toolsUsed);
+    if (completed.appended) {
+      const suffix = chartCompletionSuffix(fullText, completed.text);
+      fullText = completed.text;
+      if (!clientGone && suffix) sseWrite(res, { type: 'token', text: suffix });
+      logger.info('[Stream] Appended the chart table the answer omitted');
     }
 
     if (clientGone) { sseEnd(res); return; }

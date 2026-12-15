@@ -11,13 +11,19 @@ import { resolveDataFollowup } from '../utils/followup-context';
  *
  * Flow per message:
  *   user message + short history
- *     → planToolCalls()   (model, strict JSON, ≤6 tools, 10s cap)
- *     → executeAgentPlan() (parallel, per-tool 30s cap, never throws)
- *     → synthesis          (existing streamed generation)
+ *     → planToolCalls()      (model, strict JSON, ≤6 tools, 3.5s cap)
+ *     → withEvidencePolicy() (code: adds the lookup a model forgot to ask for)
+ *     → executeAgentPlan()   (parallel, per-tool 30s cap, never throws)
+ *     → synthesis            (existing streamed generation)
  *
  * Degradation contract: ANY planner failure (no models, bad JSON, timeout)
- * falls back to the legacy regex tool (executeSohamTool). SOHAM_AGENT_DISABLED=1
- * disables the agent entirely (instant rollback lever).
+ * falls back to the legacy regex tool (executeSohamTool), and the evidence
+ * policy still runs there — a dead planner must not mean an unsourced answer.
+ * SOHAM_AGENT_DISABLED=1 disables the agent entirely (instant rollback lever);
+ * SOHAM_EVIDENCE_POLICY_DISABLED=1 disables only the policy.
+ *
+ * Why the policy exists: tool choice is model work, but *"may I answer from
+ * memory"* is not a question to trust a model with — see core/evidence-policy.ts.
  *
  * Callers that want to act on the plan BEFORE building context (e.g. the
  * image/chart short-circuits in the chat routes) call planToolCalls() once
@@ -34,6 +40,12 @@ import {
   type ConversationTurnLike,
 } from '../tools/agent-tools';
 import { stripInjectedContext } from '../utils/clean-message';
+import {
+  applyEvidencePolicy,
+  assessEvidenceNeed,
+  isEvidencePolicyDisabled,
+  type EvidenceReason,
+} from './evidence-policy';
 import { logger } from '../utils/logger';
 
 // ─── Capability manifest — what SOHAM can do (kept next to the tools) ─────────
@@ -298,6 +310,7 @@ Return JSON ONLY — no prose:
 Rules:
 - Empty tools [] is CORRECT and PREFERRED for greetings, chit-chat, opinions, general knowledge, coding/debugging, math, explanations, creative writing, advice, jokes-without-request, and anything you know confidently.
 - NEVER call web_search unless live/recent/external web data is genuinely required to answer accurately (or the user explicitly asks to search).
+- TREAT THESE AS REQUIRING A SEARCH even when you feel certain: any statistic or quantity (population, GDP, count of districts/cities/users), any ranking or comparison ("largest/top N/best …"), any classification or status ("is X a metro city / a district / legal / recognised"), any current office holder, any price, and anything dated this year or later. Your memory has a cutoff you cannot see; the tool does not.
 - Resolve "this match/game" using the most recent explicit user teams and video subject. Never switch year/tournament based on a similarly named old result. For match details/scores use sports_search. If identity remains ambiguous, ask for teams/date/tournament.
 - Tool failures, empty results, and web snippets are not verified live data. Never invent missing scores or weather. Use only sources relevant to the resolved subject; unrelated sources must not support an answer.
 - Use the FEWEST tools that fully answer. Max ${MAX_TOOLS_PER_PLAN}.
@@ -437,6 +450,45 @@ export interface AgentRunResult {
   plannedBy: 'model' | 'fallback';
   plannedTools: string[];
   memoryExtract: boolean;
+  /**
+   * Lookups the deterministic evidence policy contributed on top of the plan.
+   * Empty when the plan was already sourced (or the policy was disabled).
+   */
+  evidenceAdded?: SohamToolName[];
+  /** Which rules fired. Ops/debug detail, never shown to the user. */
+  evidenceReasons?: EvidenceReason[];
+}
+
+export interface EvidencePlanResult {
+  plan: AgentPlan;
+  added: SohamToolName[];
+  reasons: EvidenceReason[];
+}
+
+/**
+ * Run the plan through the evidence policy.
+ *
+ * Model-planned or not, the question "may this be answered from memory alone?"
+ * is answered in code — that is the whole point. A model that forgot to search
+ * (or a planner that timed out) still gets the tool it needed.
+ */
+export function withEvidencePolicy(plan: AgentPlan, userMessage: string): EvidencePlanResult {
+  if (isEvidencePolicyDisabled()) return { plan, added: [], reasons: [] };
+  const assessment = assessEvidenceNeed(userMessage);
+  if (!assessment.required) return { plan, added: [], reasons: [] };
+
+  const applied = applyEvidencePolicy(plan, assessment, { limit: MAX_TOOLS_PER_PLAN });
+  if (applied.added.length > 0) {
+    logger.info('[Agent] Evidence policy added a lookup the plan omitted', {
+      tools: applied.added,
+      reasons: assessment.reasons,
+    });
+  } else if (applied.skipped === 'artifact-only') {
+    logger.info('[Agent] Evidence policy deferred to the deterministic artifact path', {
+      reasons: assessment.reasons,
+    });
+  }
+  return { plan: applied.plan, added: applied.added, reasons: assessment.reasons };
 }
 
 /** Ops kill-switch: SOHAM_AGENT_DISABLED=1 bypasses the model planner entirely. */
@@ -461,9 +513,30 @@ export async function runSohamAgent(
   let plan = opts.plan !== undefined ? opts.plan : await planToolCalls(userMessage, history, opts.deps);
 
   if (!plan) {
-    // Legacy safety net — the pre-agent behavior, unchanged
+    /*
+     * Legacy safety net — the pre-agent behavior. The evidence policy runs here
+     * too: a dead planner is exactly when a model is most likely to be left
+     * answering a research question from memory. A regex skill hit (joke,
+     * translate, play …) is respected as-is; only a genuinely empty result is
+     * completed with the lookup the message needed.
+     */
     const legacy = await executeSohamTool(userMessage, history).catch(() => null);
-    return { results: legacy ? [legacy] : [], plannedBy: 'fallback', plannedTools: legacy ? [legacy.tool] : [], memoryExtract: true };
+    if (legacy) {
+      return { results: [legacy], plannedBy: 'fallback', plannedTools: [legacy.tool], memoryExtract: true };
+    }
+    const rescued = withEvidencePolicy({ tools: [], memoryExtract: true }, userMessage);
+    if (rescued.added.length === 0) {
+      return { results: [], plannedBy: 'fallback', plannedTools: [], memoryExtract: true };
+    }
+    const rescuedResults = await executeAgentPlan(rescued.plan, { history, userId: opts.userId }, { runners: opts.runners });
+    return {
+      results: rescuedResults,
+      plannedBy: 'fallback',
+      plannedTools: rescued.plan.tools.map(step => step.tool),
+      memoryExtract: true,
+      evidenceAdded: rescued.added,
+      evidenceReasons: rescued.reasons,
+    };
   }
 
   const resolved = resolveDataFollowup(userMessage, history);
@@ -474,8 +547,21 @@ export async function runSohamAgent(
     plan = { ...plan, tools: [{ tool: 'sports_search', query: resolved, why: 'Resolve the user’s explicit match reference' }] };
   }
 
+  // Grounding gate: a model plan that skipped the lookup still gets it.
+  const policed = withEvidencePolicy(plan, userMessage);
+  plan = policed.plan;
+  const evidenceAdded = policed.added;
+  const evidenceReasons = policed.reasons;
+
   if (plan.tools.length === 0) {
-    return { results: [], plannedBy: 'model', plannedTools: [], memoryExtract: plan.memoryExtract };
+    return {
+      results: [],
+      plannedBy: 'model',
+      plannedTools: [],
+      memoryExtract: plan.memoryExtract,
+      evidenceAdded,
+      evidenceReasons,
+    };
   }
 
   const executionPlan = resolved !== userMessage ? { ...plan, tools: plan.tools.map(step => ['web_search', 'sports_search', 'weather_search'].includes(step.tool) ? { ...step, query: resolved } : step) } : plan;
@@ -485,5 +571,7 @@ export async function runSohamAgent(
     plannedBy: 'model',
     plannedTools: plan.tools.map(t => t.tool),
     memoryExtract: plan.memoryExtract,
+    evidenceAdded,
+    evidenceReasons,
   };
 }
