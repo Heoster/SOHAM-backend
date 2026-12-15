@@ -7,6 +7,8 @@ import {
   CAPABILITY_MANIFEST,
   KNOWN_TOOL_NAMES,
   DEFAULT_RUNNERS,
+  augmentPlanWithExplicitRequests,
+  extractImageRequestSubject,
   normalizePlan,
   planToolCalls,
   executeAgentPlan,
@@ -14,6 +16,7 @@ import {
   isPlannerWorthy,
   type AgentPlan,
 } from '../core/soham-agent';
+import { EVIDENCE_RULES } from '../core/orchestrator';
 import { runToolByName, detectToolIntent, collectResearchSources, type SohamToolResult } from '../tools/agent-tools';
 
 async function main() {
@@ -203,6 +206,77 @@ async function main() {
   const junk = await runToolByName('web_read' as any, '', []);
   assert.equal(junk.ok, false);
   console.log('runToolByName ok — structured failure, no throw');
+
+  // ── 7) Plan completion: an explicit image request cannot be dropped ──────────
+  // Exported chat cf9d21f9: the model planned only play_video for a message that
+  // also asked for an image; no picture was generated and the synthesis model
+  // invented a quickchart.io image URL instead.
+  const MULTI_PART =
+    "Play 'imagine dragon' while I imagine a new React hook and generate an image of " +
+    "what that hook's state tree looks like. and write heoster 100 times";
+
+  assert.equal(
+    extractImageRequestSubject(MULTI_PART),
+    "image of what that hook's state tree looks like",
+    'the image subject is extracted before the next instruction',
+  );
+  assert.equal(extractImageRequestSubject('draw me a poster for a jazz night'), 'poster for a jazz night');
+  assert.equal(extractImageRequestSubject('generate an image of a dragon and a castle'), 'image of a dragon and a castle');
+  assert.equal(
+    extractImageRequestSubject('how do I generate an image in python with the openai api'),
+    null,
+    'a question about image generation is not a request to render one',
+  );
+  assert.equal(extractImageRequestSubject('write python code to generate an image of a cat'), null);
+  assert.equal(extractImageRequestSubject('what is the capital of France'), null);
+
+  const imageDropped = await planToolCalls(MULTI_PART, [], {
+    generateText: async () => `{"tools":[{"tool":"play_video","args":{"query":${JSON.stringify(MULTI_PART)}}}],"memory_extract":true}`,
+  });
+  assert.deepEqual(imageDropped!.tools.map(t => t.tool), ['play_video', 'image_generate']);
+  assert.equal(imageDropped!.tools[1].query, "image of what that hook's state tree looks like");
+  console.log('plan completion ok — a dropped image request is restored');
+
+  // A plan that already carries the media step is left alone (no duplicates, no
+  // chart→image downgrade).
+  const alreadyImage: AgentPlan = { tools: [{ tool: 'image_generate', query: 'a cat' }], memoryExtract: false };
+  assert.deepEqual(augmentPlanWithExplicitRequests(alreadyImage, 'draw a cat picture'), alreadyImage);
+  const chartPlan: AgentPlan = { tools: [{ tool: 'chart', query: 'sales by month' }], memoryExtract: false };
+  assert.deepEqual(augmentPlanWithExplicitRequests(chartPlan, 'generate an image of the chart'), chartPlan);
+  const untouched: AgentPlan = { tools: [{ tool: 'web_search', query: 'ipl score' }], memoryExtract: true };
+  assert.deepEqual(augmentPlanWithExplicitRequests(untouched, 'latest ipl score'), untouched);
+  // An empty plan stays empty: completing it would turn a compound
+  // image+text request into a terminal image-only reply.
+  const emptyPlan: AgentPlan = { tools: [], memoryExtract: true };
+  assert.deepEqual(
+    augmentPlanWithExplicitRequests(emptyPlan, 'generate an image of a cat and write a poem'),
+    emptyPlan,
+  );
+
+  // Over-cap plans keep the image step: it is the request the user notices.
+  const fullPlan: AgentPlan = {
+    tools: Array.from({ length: 6 }, (_, i) => ({ tool: 'joke' as const, query: `topic ${i}` })),
+    memoryExtract: true,
+  };
+  const capped = augmentPlanWithExplicitRequests(fullPlan, 'generate an image of a lighthouse');
+  assert.equal(capped.tools.length, 6);
+  assert.equal(capped.tools[5].tool, 'image_generate');
+  console.log('plan completion ok — cap respected, image step kept, no duplicates');
+
+  // ── 8) Media grounding rules are actually in the prompt ──────────────────────
+  // The exported reply said "Playing …" after a failed play and rendered a made-up
+  // image URL. The synthesis prompt must forbid both.
+  assert.match(EVIDENCE_RULES, /Never invent media/);
+  assert.match(EVIDENCE_RULES, /playback did NOT start/);
+  const { buildSohamPromptContext } = await import('../core/orchestrator');
+  const ctxv = await buildSohamPromptContext({
+    message: 'hi',
+    history: [],
+    agentPlan: { tools: [], memoryExtract: false },
+  });
+  assert.match(ctxv.prompt, /Never invent media/, 'context prompt must carry the media grounding rule');
+  assert.match(ctxv.prompt, /playback did NOT start/);
+  console.log('grounding ok — no invented media, no claimed playback');
 
   console.log('agent checks passed ✔');
 }

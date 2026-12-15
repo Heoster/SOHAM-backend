@@ -33,6 +33,7 @@ import {
   type SohamToolResult,
   type ConversationTurnLike,
 } from '../tools/agent-tools';
+import { stripInjectedContext } from '../utils/clean-message';
 import { logger } from '../utils/logger';
 
 // ─── Capability manifest — what SOHAM can do (kept next to the tools) ─────────
@@ -131,6 +132,111 @@ export function normalizePlan(raw: z.infer<typeof PlanSchema> | null): AgentPlan
   return { tools, memoryExtract: raw.memory_extract !== false };
 }
 
+// ─── Deterministic plan completion ───────────────────────────────────────────
+
+/*
+ * The planner is a model, and models drop parts of multi-part messages. One
+ * observed turn asked for three things — "play 'imagine dragon' … generate an
+ * image of what that hook's state tree looks like … write heoster 100 times" —
+ * and came back with a play_video-only plan: no image was generated, and the
+ * synthesis model filled the gap with a fabricated quickchart.io image URL.
+ *
+ * A missing search tool degrades a reply; a missing *media* request breaks the
+ * answer, so an explicit image instruction is restored deterministically after
+ * planning. Deliberately narrow: the message must *instruct* a picture (verb +
+ * image noun, or "<image noun> of …") and must not be a question *about* image
+ * generation — "how do I generate an image in Python" is an explanation, and
+ * rendering a picture there would be noise plus a wasted free-tier call.
+ */
+const IMAGE_NOUN = '(?:image|picture|photo|illustration|artwork|poster|logo|drawing|painting|avatar|wallpaper|icon)';
+
+const IMAGE_ACTION_RE = new RegExp(
+  `\\b(?:generate|create|draw|make|design|render|paint|sketch|illustrate)\\s+(?:me\\s+)?(?:an?\\s+|the\\s+|this\\s+|that\\s+)?${IMAGE_NOUN}\\b`,
+  'i',
+);
+const IMAGE_OF_RE = new RegExp(`\\b${IMAGE_NOUN}\\s+(?:of|showing|depicting)\\b`, 'i');
+
+/** Messages that talk *about* images/code instead of asking SOHAM to draw one. */
+const IMAGE_META_TALK_RE =
+  /(?:^|\b)(?:how\s+(?:to|do|can|should|would)|what\s+(?:is|are)|why\s+(?:is|do)|tutorial|guide|documentation|docs?|code\s+(?:to|that|for)|script\s+(?:to|that|for)|snippet|with\s+(?:python|javascript|typescript|node\.?js|react)\b|prompt\s+(?:for|to|in)\b)/i;
+
+/**
+ * Cut a following, unrelated instruction off an image subject:
+ * "…what the state tree looks like. and write heoster 100 times" →
+ * "what the state tree looks like".
+ */
+function trimTrailingInstruction(text: string): string {
+  return text
+    .replace(/[.;!?]?\s+(?:and\s+)?(?:then\s+)?(?:please\s+)?(?:also\s+)?(?:write|repeat|list|tell|explain|answer|calculate|say|type|print|count|play|search|summari[sz]e)\b[\s\S]*$/i, '')
+    .replace(/[,;]?\s+(?:and|then|plus)\s+(?:also\s+)?(?:write|repeat|list|tell|explain|count|print|say)\b[\s\S]*$/i, '')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+/**
+ * The picture the user asked for, as a prompt for the image pipeline, or null
+ * when the message is not an image request. Exported for the regression tests.
+ */
+export function extractImageRequestSubject(message: string): string | null {
+  const text = stripInjectedContext(message);
+  if (!text) return null;
+  if (!IMAGE_ACTION_RE.test(text) && !IMAGE_OF_RE.test(text)) return null;
+  if (IMAGE_META_TALK_RE.test(text)) return null;
+
+  const nounClause = text.match(
+    new RegExp(`\\b(${IMAGE_NOUN})\\s+(of|showing|depicting)\\s+([\\s\\S]+)$`, 'i'),
+  );
+  if (nounClause) {
+    const subject = trimTrailingInstruction(nounClause[3]);
+    if (subject.length >= 2) {
+      return `${nounClause[1].toLowerCase()} ${nounClause[2].toLowerCase()} ${subject}`.slice(0, 300);
+    }
+  }
+
+  const actionClause = text.match(
+    new RegExp(
+      `\\b(?:generate|create|draw|make|design|render|paint|sketch|illustrate)\\s+(?:me\\s+)?(?:an?\\s+|the\\s+|this\\s+|that\\s+)?(${IMAGE_NOUN})\\s*([\\s\\S]*)$`,
+      'i',
+    ),
+  );
+  if (actionClause) {
+    const noun = actionClause[1].toLowerCase();
+    const rest = trimTrailingInstruction(actionClause[2]);
+    return (rest ? `${noun} ${rest}` : noun).slice(0, 300);
+  }
+
+  const whole = trimTrailingInstruction(text);
+  if (whole.length < 2) return null;
+  return whole.slice(0, 300);
+}
+
+/**
+ * Restore an explicit media request the model's plan dropped. A plan that
+ * already carries image_generate or chart is left untouched (no duplicates, no
+ * chart→image downgrade).
+ */
+export function augmentPlanWithExplicitRequests(plan: AgentPlan, userMessage: string): AgentPlan {
+  /*
+   * Only a plan the model already committed to a tool for. An empty plan stays
+   * empty: the routes short-circuit a plan whose every step is image_generate
+   * into a terminal "here's your image" reply, so completing an empty plan for
+   * "generate an image of a cat and write a poem" would silently drop the poem.
+   * (The empty-plan image gap is a planner-quality issue with its own fix in
+   * the prompt, not something to paper over here.)
+   */
+  if (plan.tools.length === 0) return plan;
+  if (plan.tools.some(step => step.tool === 'image_generate' || step.tool === 'chart')) return plan;
+  const subject = extractImageRequestSubject(userMessage);
+  if (!subject) return plan;
+  // Append, and keep the image step even when the plan is already at the cap:
+  // the media request is the one the user will notice missing.
+  const kept = plan.tools.slice(0, MAX_TOOLS_PER_PLAN - 1);
+  return {
+    ...plan,
+    tools: [...kept, { tool: 'image_generate', query: subject, why: 'explicit image request in the message' }],
+  };
+}
+
 // ─── Planner ──────────────────────────────────────────────────────────────────
 
 /**
@@ -197,7 +303,8 @@ Rules:
 - Use the FEWEST tools that fully answer. Max ${MAX_TOOLS_PER_PLAN}.
 - web_search already READS the top 3 pages — do not add web_read for the same topic. web_read is ONLY for explicit URLs/pages the user wants opened.
 - Wikipedia is for quick encyclopedic background; pair it with web_search when freshness matters.
-- play_video for any "play"/"watch" request — including "them"/"it", which may reference a previous list.
+- play_video for any "play"/"watch" request — including "them"/"it", which may reference a previous list. Its args.query must be ONLY what to play (a song/video title, e.g. "imagine dragon"), never the whole message.
+- A message can ask for SEVERAL things ("play X while I … and draw Y"). Plan one step per part you can serve; never drop an explicit image request because another tool is also needed.
 - chart ONLY for real numbers or well-known published figures. image_generate ONLY for artwork — never for data.
 - timer / alarm / reminder / countdown requests: tools=[] — they are pure clock math answered with the TODAY line in the system prompt (state the end time; SOHAM has no timer tool and cannot alert anyone).
 - memory_extract=false ONLY when the turn has nothing durable to remember (greeting, thanks, one-word reply).
@@ -258,8 +365,15 @@ export async function planToolCalls(
     ]);
     if (!raw) { logger.warn('[Agent] Planner timed out or returned nothing'); return null; }
     const plan = normalizePlan(parsePlanJson(raw));
-    if (!plan) logger.warn('[Agent] Planner returned unparseable plan', { raw: raw.slice(0, 200) });
-    return plan;
+    if (!plan) {
+      logger.warn('[Agent] Planner returned unparseable plan', { raw: raw.slice(0, 200) });
+      return plan;
+    }
+    const completed = augmentPlanWithExplicitRequests(plan, userMessage);
+    if (completed.tools.length !== plan.tools.length) {
+      logger.info('[Agent] Added image_generate — the model plan dropped an explicit image request');
+    }
+    return completed;
   } catch (err) {
     logger.warn('[Agent] Planner failed', { error: err instanceof Error ? err.message : String(err) });
     return null;

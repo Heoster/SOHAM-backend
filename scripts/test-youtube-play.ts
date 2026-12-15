@@ -7,10 +7,13 @@ import {
   buildYouTubeSearchUrl,
   extractPlayQuery,
   extractVideoId,
+  normalizePlayRequest,
   parseYouTubeSearchMarkdown,
   playYouTubeVideo,
+  resolveReferencedQuery,
 } from '../tools/youtube-play';
 import { detectToolIntent, executeSohamTool } from '../tools/agent-tools';
+import { runSohamAgent } from '../core/soham-agent';
 import { stripInjectedContext } from '../utils/clean-message';
 
 // ─── 0) Frontend SOHAM_CLOCK injection must be stripped everywhere ──────────
@@ -41,6 +44,25 @@ assert.equal(extractPlayQuery('play cricket world cup final'), null, 'sports mus
 assert.equal(extractPlayQuery('what is the weather today'), null);
 assert.equal(extractPlayQuery('play "Imagine" by John Lennon and generate an image of a dove'), 'Imagine by John Lennon', 'compound play+image clause must be cut from the play query');
 assert.equal(extractPlayQuery('play despacito and explain the lyrics'), 'despacito');
+
+// ─── 1b) Whole user messages must reduce to the thing to play ───────────────
+// Exported chat cf9d21f9: the model planner copied the entire message into
+// args.query, so the YouTube search ran on the whole sentence, found nothing,
+// and the chat showed a dead player under a reply about "Imagine Dragons".
+const COMPOUND_MESSAGE =
+  "Play 'imagine dragon' while I imagine a new React hook and generate an image of " +
+  "what that hook's state tree looks like. and write heoster 100 times";
+assert.equal(extractPlayQuery(COMPOUND_MESSAGE), 'imagine dragon', 'compound sentence must reduce to the playable subject');
+assert.equal(normalizePlayRequest(COMPOUND_MESSAGE), 'imagine dragon');
+assert.deepEqual(
+  resolveReferencedQuery(normalizePlayRequest(COMPOUND_MESSAGE), []),
+  { kind: 'search', query: 'imagine dragon', reason: 'explicit query' },
+);
+assert.equal(normalizePlayRequest('play lofi hip hop while I study'), 'lofi hip hop', 'a "while I …" clause is not part of the query');
+assert.equal(normalizePlayRequest("play 'imagine dragon'"), 'imagine dragon', 'delimiting quotes must not reach the search');
+assert.equal(normalizePlayRequest("play don't stop believin"), "don't stop believin", 'apostrophes inside a word survive');
+assert.equal(normalizePlayRequest('play them'), 'them', 'anaphora still reaches reference resolution');
+assert.equal(normalizePlayRequest('despacito'), 'despacito', 'an already-clean subject is untouched');
 
 // ─── 2) Intent wiring ───────────────────────────────────────────────────────
 assert.equal(detectToolIntent('play despacito')?.tool, 'play_video');
@@ -227,6 +249,25 @@ void (async () => {
   if (originalEnv.JINA_API_KEY === undefined) delete process.env.JINA_API_KEY; else process.env.JINA_API_KEY = originalEnv.JINA_API_KEY;
   if (originalEnv.FIRECRAWL_API_KEY === undefined) delete process.env.FIRECRAWL_API_KEY; else process.env.FIRECRAWL_API_KEY = originalEnv.FIRECRAWL_API_KEY;
 
+  // ─── 5g) End-to-end: a planner that echoes the whole message ────────────────
+  // Section 1b covers the pure extraction; this proves the planner→tool path
+  // searches only the playable subject (reproduces the exported chat).
+  {
+    globalThis.fetch = (async () => new Response(SAMPLE_MARKDOWN, { status: 200 })) as typeof fetch;
+    try {
+      const run = await runSohamAgent(COMPOUND_MESSAGE, [], {
+        plan: { tools: [{ tool: 'play_video', query: COMPOUND_MESSAGE }], memoryExtract: false },
+      });
+      const played = run.results[0];
+      assert.equal(played?.tool, 'play_video');
+      assert.equal(played?.ok, true);
+      assert.equal(played?.query, 'imagine dragon', 'the searched query must be the playable subject');
+      assert.ok(played?.openUrl?.includes('watch?v='), `expected a watch URL, got ${played?.openUrl}`);
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+  }
+
   // ─── 6) Conversation reference resolution — "play them" after a song list ──
   {
     const { resolveReferencedQuery } = await import('../tools/youtube-play');
@@ -282,6 +323,11 @@ void (async () => {
       assert.equal(tool?.tool, 'play_video');
       assert.ok(tool?.openUrl?.includes(encodeURIComponent('Delhi Se Manali')), `must resolve to the listed song, got: ${tool?.openUrl}`);
       assert.equal(tool?.ok, false, 'offline sandbox — must fail gracefully with the resolved search URL');
+      assert.match(
+        String(tool?.output),
+        /Playback did NOT start/,
+        'a failed play must tell the synthesis model not to claim playback',
+      );
     } finally {
       globalThis.fetch = originalFetch;
     }

@@ -1,7 +1,7 @@
 {
   "name": "soham-backend-server",
   "version": "1.0.0",
-  "description": "SOHAM AI Backend Server — Everything intelligent happens here",
+  "description": "SOHAM AI Backend Server \u2014 Everything intelligent happens here",
   "main": "dist/server.js",
   "scripts": {
     "dev": "ts-node-dev --respawn --transpile-only server.ts",
@@ -12,6 +12,8 @@
     "setup": "node setup.js",
     "typecheck": "tsc --noEmit",
     "test:intent": "node -r ts-node/register/transpile-only scripts/eval-intent-detector.ts",
+    "test:agent": "node -r ts-node/register/transpile-only scripts/test-agent.ts",
+    "test:youtube": "node -r ts-node/register/transpile-only scripts/test-youtube-play.ts",
     "test:cloudflare": "node -r ts-node/register/transpile-only scripts/test-cloudflare-ai.ts",
     "test:auto-router": "node -r ts-node/register/transpile-only scripts/test-auto-router.ts",
     "lint": "eslint . --ext .ts",

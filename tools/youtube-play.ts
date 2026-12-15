@@ -205,7 +205,13 @@ export function resolveReferencedQuery(
 export function sanitizePlayQuery(query: string): string {
   return query
     .replace(/[\u0000-\u001f\u007f]/g, ' ')
-    .replace(/[<>"]/g, ' ')
+    .replace(/[<>"\u201c\u201d]/g, ' ')
+    // A quote at a word edge is the user delimiting a title, not part of it:
+    // "play 'imagine dragon'" → imagine dragon. YouTube reads quotes as an
+    // exact-phrase operator, so keeping them narrows the search to nothing.
+    // Apostrophes *inside* a word ("don't stop") are left alone.
+    .replace(/(^|[\s(\[{])['\u2018\u2019](?=\S)/g, '$1')
+    .replace(/(\S)['\u2018\u2019](?=$|[\s)\]},.!?])/g, '$1')
     .replace(/\s+/g, ' ')
     .trim()
     .slice(0, 150);
@@ -239,6 +245,9 @@ export function extractPlayQuery(message: string): string | null {
   m = m
     .replace(/^(?:the|a|some|this|that|me)\s+/i, '')
     .replace(/\s+(?:on|in|from|via)\s+(?:youtube|yt|youtube\.com)\b\.?\s*$/i, ' ') // trailing "on youtube"
+    // Cut off a clause that describes what the *user* is doing, not what to
+    // play: "play lofi while I write the docs" → "lofi".
+    .replace(/[,;]?\s+(?:while|whilst)\s+(?:i|you|we|he|she|they)\b[\s\S]*$/i, ' ')
     // Cut off trailing non-play clauses from compound requests:
     // "play X and generate an image of …" → "X" (image request handled by the planner).
     .replace(/[,;]?\s+(?:and|then|plus)\s+(?:also\s+)?(?:generate|create|draw|make|design|render|paint|sketch|illustrate|write|draft|explain|summari[sz]e|tell|list|build|show|give)\b[\s\S]*$/i, ' ')
@@ -252,6 +261,34 @@ export function extractPlayQuery(message: string): string | null {
   if (/\b(?:cricket|ipl|football|soccer|basketball|tennis|hockey|baseball|score|match|matches|tournament|league|grand slam|world cup|odi|t20)\b/i.test(m)) return null;
 
   return sanitizePlayQuery(m);
+}
+
+/**
+ * Reduce an incoming play request to the *thing to play*.
+ *
+ * The model planner receives the user's whole message and may copy it straight
+ * into `args.query`. That used to reach the YouTube search verbatim:
+ *
+ *   "Play 'imagine dragon' while I imagine a new React hook and generate an
+ *    image of what that hook's state tree looks like. and write heoster 100
+ *    times"
+ *
+ * — a query no video matches, so playback failed and the chat showed an empty
+ * player next to a reply about Imagine Dragons. Every entry point (planner,
+ * regex fallback, rescue path) funnels through here so only the playable
+ * subject is ever searched.
+ *
+ * A bare subject ("despacito") or an anaphor ("them", "it") is returned
+ * unchanged, so `resolveReferencedQuery` can still resolve list/URL references.
+ */
+export function normalizePlayRequest(raw: string): string {
+  const text = stripInjectedContext(raw).trim();
+  if (!text) return '';
+  const extracted = extractPlayQuery(text);
+  if (extracted) return extracted;
+  // Not a "play …" command: the planner already picked the subject, or it is an
+  // anaphor. Only a stray leading play-verb is stripped.
+  return sanitizePlayQuery(text.replace(/^(?:play|put on|hear|listen to)\s+/i, ''));
 }
 
 // ─── URL building ─────────────────────────────────────────────────────────────

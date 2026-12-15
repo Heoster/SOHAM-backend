@@ -10,7 +10,7 @@ user message (+ last 4 turns)
         │
         ▼
 ┌───────────────────┐   fences/prose → JSON → zod → known tools only
-│ 1. PLAN            │   ≤6 tools · deduped · 10s cap · failure ⇒ regex fallback
+│ 1. PLAN            │   ≤6 tools · deduped · 3.5s cap · failure ⇒ regex fallback
 │ core/soham-agent.ts│
 └───────────────────┘
         │
@@ -114,3 +114,55 @@ Both chat routes call `planToolCalls()` **once**, then:
    agent — the SVG is emitted through the `image` SSE event after context
    settles (and `imageUrl`/`imageProvider` in the JSON route) while the other
    tools' results feed synthesis. Nothing in the plan is silently dropped.
+
+## Deterministic plan completion (media requests can't be dropped)
+
+The plan is written by a model, and a model will drop part of a multi-part
+message. Exported chat `cf9d21f9-…` asked for three things — *play “imagine
+dragon”, imagine a React hook, generate an image of its state tree, write
+heoster 100 times* — and the plan came back with `play_video` only. No image
+was rendered; the synthesis model patched the hole with an invented
+`quickchart.io` markdown image, which the UI renders like a real result.
+
+So after `normalizePlan()` the planner applies
+**`augmentPlanWithExplicitRequests()`** (`core/soham-agent.ts`):
+
+- applies to plans that already carry at least one step — an empty plan stays
+  empty, because a plan whose every step is `image_generate` short-circuits
+  into a terminal image-only reply and would drop the text half of
+  "generate an image of a cat and write a poem";
+- if the message *instructs* a picture (`generate/draw/make … an image`, or
+  `<image noun> of …`) and the plan carries neither `image_generate` nor
+  `chart`, an `image_generate` step is appended with the extracted subject
+  (`image of what that hook's state tree looks like` — a following instruction
+  like `and write heoster 100 times` is cut off);
+- a plan already carrying `image_generate`/`chart` is untouched — no
+  duplicates, no chart→image downgrade;
+- at the 6-tool cap the image step still wins over the last planned step,
+  because it is the one the user notices missing;
+- questions *about* image generation (`how do I generate an image in Python`,
+  `write python code to generate an image of a cat`) are left alone — a
+  rendered picture there is noise plus a wasted free-tier call.
+
+Routes need no change: both chat routes call `planToolCalls()` once, so the
+completed plan flows into the single-purpose short-circuit or the mixed-plan
+inline image event automatically.
+
+The planner prompt also states the two rules models get wrong: `play_video`'s
+`args.query` is only the thing to play (never the whole message — the tool
+normalizes anyway, see `docs/YOUTUBE_PLAY_TOOL.md`), and every part of a
+multi-part message needs its own step.
+
+## Grounding rules the prompt always carries
+
+`EVIDENCE_RULES` (`core/orchestrator.ts`) is the first context block of every
+grounded answer and is exported so tests can assert it. Beyond the evidence
+rules for live data it now says:
+
+- **Never invent media** — no image markdown or picture/video URLs that no tool
+  returned; if an image was requested but could not be rendered, say so.
+- **A failed `play_video` means playback did NOT start** — say that plainly and
+  offer the search link; never write “Playing …” or name a video that was not
+  resolved.
+
+Regression: `npm run test:agent` (plan completion + rule presence).

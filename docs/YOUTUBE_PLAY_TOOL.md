@@ -66,6 +66,41 @@ Also: set `JINA_API_KEY` in the deployment. Keyless `r.jina.ai` works but is a
 shared, aggressively rate-limited pool — the play tool is Jina-primary, so a
 missing/limited key is the difference between instant playback and a timeout.
 
+## Compound messages: search the subject, never the sentence
+
+The model planner (`core/soham-agent.ts`) puts its chosen value in
+`play_video`'s `args.query` — and a planner will copy the user's whole message
+there. One exported turn (`cf9d21f9-…`) proves the cost:
+
+```
+user:   Play 'imagine dragon' while I imagine a new React hook and generate an
+        image of what that hook's state tree looks like. and write heoster 100 times
+searched: "'imagine dragon' while I imagine a new React hook and generate an
+           image of …"          ← no video matches this → play failed
+reply:   "**Playing “Imagine Dragons”** – I couldn't locate a specific playable video"
+```
+
+Every entry point now funnels through **`normalizePlayRequest()`**
+(`tools/youtube-play.ts`) before `resolveReferencedQuery()`:
+
+- `extractPlayQuery()` runs first, so only a play command's subject survives
+  (`play X …` → `X`), with compound clauses cut: `and <verb> …`, `while I …`.
+- Wrapping quotes are dropped (`'imagine dragon'` → `imagine dragon`); YouTube
+  reads quotes as an exact-phrase operator, so they narrow the search instead
+  of helping it. Apostrophes inside a word (`don't stop believin`) are kept.
+- A bare subject (`despacito`) and anaphora (`them`, `it`) pass through
+  untouched, so conversation-reference resolution still works.
+
+When playback genuinely fails, the tool result says so in words the synthesis
+model can act on — *"Playback did NOT start — say so plainly, never write
+“Playing …”"* — and `EVIDENCE_RULES` in `core/orchestrator.ts` repeats the
+rule for every answer. The exported reply both claimed playback and substituted
+an invented `quickchart.io` image for the one it never generated; the grounding
+rules now forbid inventing media URLs.
+
+Regression: `npm run test:youtube` (section 1b + 5g) replays the exported
+message through both the pure extraction and the real planner→tool→fetch path.
+
 ## Weaknesses of this approach (read before relying on it)
 
 This is, fundamentally, **scraping YouTube's search page through a third-party

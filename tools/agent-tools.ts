@@ -2,7 +2,7 @@ import { buildNewsEvidence } from './news-evidence';
 import { weatherSearch, sportsSearch } from './live-data';
 import { resolveDataFollowup } from '../utils/followup-context';
 import { formatResultsForAI, searchDuckDuckGo } from './duckduckgo';
-import { extractPlayQuery, resolveReferencedQuery, type ConversationTurnLike } from './youtube-play';
+import { extractPlayQuery, normalizePlayRequest, resolveReferencedQuery, type ConversationTurnLike } from './youtube-play';
 export type { ConversationTurnLike };
 import { stripInjectedContext } from '../utils/clean-message';
 
@@ -512,8 +512,17 @@ function verifiedLine(title: string | undefined, query: string): string {
 }
 
 async function playVideoTool(query: string, history: ConversationTurnLike[] = []): Promise<SohamToolResult> {
+  /*
+   * The planner hands us `args.query`, and a model will happily pass the entire
+   * user message: "Play 'imagine dragon' while I imagine a new React hook and
+   * generate an image …" reached the YouTube search word for word, found
+   * nothing, and left the chat with a failed player. Reduce the request to the
+   * thing to play *before* anaphora resolution, so "play them" still works
+   * while a compound sentence becomes "imagine dragon".
+   */
+  const asked = normalizePlayRequest(query);
   // "play them" / "play it" / "play the second one" → resolve via conversation
-  const resolution = resolveReferencedQuery(query, history);
+  const resolution = resolveReferencedQuery(asked || query, history);
 
   if (resolution.kind === 'direct') {
     const id = resolution.videoId;
@@ -539,7 +548,7 @@ async function playVideoTool(query: string, history: ConversationTurnLike[] = []
     } catch { /* offline / blocked — placeholder title is fine */ }
     return {
       tool: 'play_video',
-      query,
+      query: asked || query,
       ok: true,
       output:
         `Playing: ${title}\n` +
@@ -569,7 +578,8 @@ async function playVideoTool(query: string, history: ConversationTurnLike[] = []
         ok: false,
         output:
           `Couldn't resolve a playable video for "${result.query || safeQuery}" right now. ` +
-          `Open the search results here: ${result.searchUrl || 'https://www.youtube.com/results'}`,
+          `Playback did NOT start — say so plainly, never write "Playing …" or invent a title, ` +
+          `and offer the search results here: ${result.searchUrl || 'https://www.youtube.com/results'}`,
         openUrl: result.searchUrl || 'https://www.youtube.com/results',
       };
     }
@@ -597,7 +607,7 @@ async function playVideoTool(query: string, history: ConversationTurnLike[] = []
       },
     };
   } catch (error) {
-    return { tool: 'play_video', query: safeQuery, ok: false, output: `Play video failed: ${String(error)}` };
+    return { tool: 'play_video', query: safeQuery, ok: false, output: `Play video failed (playback did NOT start): ${String(error)}` };
   }
 }
 
