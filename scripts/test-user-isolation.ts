@@ -8,10 +8,17 @@ import * as generation from '../routing/smart-fallback';
 import * as orchestration from '../core/orchestrator';
 import { buildSystemPrompt } from '../routes/system-prompt';
 import { generateKeyPairSync, sign } from 'crypto';
-import { userIdentityMiddleware, verifyUserToken } from '../middleware/user-identity';
+import {
+  IdentityUnavailableError,
+  __ageIdentityKeysForTests,
+  __resetIdentityCacheForTests,
+  userIdentityMiddleware,
+  verifyUserToken,
+} from '../middleware/user-identity';
 import { getProfileHandler, upsertProfileHandler, deleteProfileHandler } from '../routes/memory/profile';
 import { listDocumentsHandler, getDocumentHandler, deleteDocumentHandler } from '../routes/documents';
 import { extractMemoriesHandler } from '../routes/memory/extract';
+import { MemoryExtractionService } from '../memory/memory-extraction-service';
 import { searchKnowledgeHandler } from '../routes/memory/knowledge';
 import { queryRagEntries } from '../memory/enhanced-rag';
 import { loadCrossDeviceHistory } from '../memory/agent-memory';
@@ -27,6 +34,8 @@ app.use(express.json());
 app.use('/api', userIdentityMiddleware(async token => {
   if (token === 'signed-a') return 'user-a';
   if (token === 'signed-b') return 'user-b';
+  // The identity provider itself is down: a bad moment, not a bad session.
+  if (token === 'identity-outage') throw new IdentityUnavailableError('identity key fetch failed');
   throw new Error('invalid token');
 }));
 app.post('/api/chat', (req, res) => res.json({ userId: req.verifiedUserId || null }));
@@ -61,6 +70,59 @@ async function main() {
   assert.equal((await request('/documents/private-doc?userId=user-a', 'signed-b', undefined, 'DELETE')).status, 403);
   assert.equal((await request('/memory/extract', 'signed-b', { userId: 'user-a', userMessage: 'secret', assistantResponse: 'secret' })).status, 403);
   assert.equal((await request('/memory/knowledge/search', 'signed-b', { query: 'user-a secret' })).status, 403);
+
+  /*
+   * An identity *outage* must not read as a bad session.
+   *
+   * Reporting "the signing keys could not be fetched" as `401` is what made a
+   * cold backend look to the browser like a signed-out user: the client
+   * refreshed a perfectly good token, retried, and was rejected again. The
+   * request is still refused and no data is touched — only the status says
+   * "retry" instead of "sign in".
+   */
+  const outage = await request('/documents', 'identity-outage');
+  assert.equal(outage.status, 503);
+  const outageBody = await outage.json() as any;
+  assert.equal(outageBody.error, 'IDENTITY_UNAVAILABLE');
+  assert.equal(outageBody.retryable, true);
+  assert.equal(outage.headers.get('retry-after'), '1');
+  // A claimed userId does not turn an outage into a 403 — or into a success.
+  assert.equal((await request('/memory/extract', 'identity-outage', { userId: 'user-a', userMessage: 'x', assistantResponse: 'y' })).status, 503);
+
+  /*
+   * `/memory/extract` field and response contract.
+   *
+   * The chat panel sent `assistantMessage` while the route read only
+   * `assistantResponse`, so every real call answered 400 and memory extraction
+   * never ran. Both names work now, and the response carries the memories
+   * themselves: the client mirrors them into IndexedDB, so a bare count meant
+   * nothing was ever written locally even when the server did extract.
+   */
+  const originalDetailed = MemoryExtractionService.prototype.extractAndStoreDetailed;
+  let received: any;
+  MemoryExtractionService.prototype.extractAndStoreDetailed = async function (context: any) {
+    received = context;
+    return { count: 1, memories: [{ content: 'prefers chai', category: 'preference' }] };
+  };
+  try {
+    const sentAsApp = await request('/memory/extract', 'signed-b', { userId: 'user-b', userMessage: 'I like chai', assistantMessage: 'Noted.' });
+    assert.equal(sentAsApp.status, 200);
+    const sentAsAppBody = await sentAsApp.json() as any;
+    assert.equal(received.assistantResponse, 'Noted.');
+    assert.equal(received.userId, 'user-b');
+    assert.equal(sentAsAppBody.extracted, 1);
+    assert.deepEqual(sentAsAppBody.memories, [{ content: 'prefers chai', category: 'preference' }]);
+
+    const sentAsDocumented = await request('/memory/extract', 'signed-b', { userId: 'user-b', userMessage: 'I like chai', assistantResponse: 'Noted.' });
+    assert.equal(sentAsDocumented.status, 200);
+    assert.equal(received.assistantResponse, 'Noted.');
+
+    const missingReply = await request('/memory/extract', 'signed-b', { userId: 'user-b', userMessage: 'I like chai' });
+    assert.equal(missingReply.status, 400);
+    assert.match((await missingReply.json() as any).error, /assistantResponse/);
+  } finally {
+    MemoryExtractionService.prototype.extractAndStoreDetailed = originalDetailed;
+  }
   assert.equal(backendCalls, 0);
 
   // Use actual RSA signatures; a decoded userId alone must never authenticate.
@@ -84,6 +146,44 @@ async function main() {
   const segments = valid.split('.');
   segments[1] = Buffer.from(JSON.stringify({ sub: 'user-a', exp: now + 3600 })).toString('base64url');
   await assert.rejects(verifyUserToken(segments.join('.')));
+
+  /*
+   * A provider outage is typed as an outage, retried once, and never reported
+   * as a rejected token — that confusion is what told signed-in users to sign
+   * in again after a cold backend failed to fetch the signing keys.
+   */
+  __resetIdentityCacheForTests();
+  let keyAttempts = 0;
+  globalThis.fetch = (async () => { keyAttempts++; throw new Error('network down'); }) as typeof fetch;
+  await assert.rejects(verifyUserToken(token({})), (error: any) => error instanceof IdentityUnavailableError);
+  assert.equal(keyAttempts, 2, 'one retry before giving up on the key endpoint');
+
+  __resetIdentityCacheForTests();
+  globalThis.fetch = (async () => { keyAttempts++; return new Response('', { status: 503 }); }) as typeof fetch;
+  await assert.rejects(verifyUserToken(token({})), (error: any) => error instanceof IdentityUnavailableError);
+
+  // Keys already fetched for this project keep working while the provider blips.
+  __resetIdentityCacheForTests();
+  keyAttempts = 0;
+  globalThis.fetch = (async () => { keyAttempts++; return Response.json({ keys: [jwk] }); }) as typeof fetch;
+  assert.equal(await verifyUserToken(token({})), 'user-b');
+  assert.equal(keyAttempts, 1);
+  assert.equal(await verifyUserToken(token({})), 'user-b');
+  assert.equal(keyAttempts, 1, 'cached keys are reused inside the refresh window');
+
+  // Past the refresh window, inside the fallback window: a failed refetch still
+  // verifies against the cached public keys.
+  __ageIdentityKeysForTests(6 * 60 * 1000);
+  globalThis.fetch = (async () => { keyAttempts++; throw new Error('network down'); }) as typeof fetch;
+  assert.equal(await verifyUserToken(token({})), 'user-b');
+  assert.equal(keyAttempts, 3);
+
+  // Past the fallback window: an unreachable provider refuses the request. It
+  // is still denied — the status only says "retry", never "you are verified".
+  __ageIdentityKeysForTests(25 * 60 * 60 * 1000);
+  await assert.rejects(verifyUserToken(token({})), (error: any) => error instanceof IdentityUnavailableError);
+  __resetIdentityCacheForTests();
+
   process.env.USER_AUTH_PROVIDER = 'supabase';
   process.env.SUPABASE_URL = 'https://supabase.example';
   process.env.SUPABASE_ANON_KEY = 'test-anon';

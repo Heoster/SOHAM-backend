@@ -10,7 +10,8 @@
   tokens are checked with the configured project's Auth `/user` endpoint.
 - `userId` is derived only from the verified token. Conflicting body, query,
   route-path and multipart user IDs return 403. Missing/invalid identity returns
-  401 before private reads/writes. Authentication outages fail closed.
+  401 before private reads/writes. Authentication outages fail closed — see
+  "401 versus 503" below for why they are reported separately.
 - Anonymous chat without a claimed user ID remains stateless. It has no private
   memory, profile, documents or history. Private-memory storage requires the
   backend-only `SUPABASE_SERVICE_ROLE_KEY`, not the public anon key.
@@ -28,6 +29,38 @@
 - Global prompts no longer disclose tester/friend lists or personal developer
   biography details, and explicitly forbid another user's private-data disclosure.
 - Streaming responses explicitly use private/no-store cache headers.
+
+## 401 versus 503: a bad session is not an outage
+
+`middleware/user-identity.ts` distinguishes the two, because the client acts on
+them differently:
+
+| Status | `error` | Meaning | What the browser should do |
+| --- | --- | --- | --- |
+| 401 | `USER_AUTH_REQUIRED` | No token on a private request | Sign in |
+| 401 | `INVALID_USER_TOKEN` | Token rejected (signature, issuer, audience, expiry, claims, or not a token at all) | Sign in again |
+| 403 | `USER_ID_MISMATCH` | Token is valid but does not own the claimed `userId` | Do not retry |
+| 503 | `IDENTITY_UNAVAILABLE` | The *verifier* could not be reached — signing-key fetch timed out, provider 5xx, malformed key set | Retry (the UI retries once automatically) |
+
+Before the split, an outage was answered with `401 INVALID_USER_TOKEN`. On a
+cold backend whose signing-key fetch timed out, that made a valid session look
+signed-out: the browser refreshed a perfectly good token, retried, was rejected
+again, and told the user to sign in — three 401s in a console for a problem
+nobody could fix by signing in.
+
+Hardening that makes the outage rare without weakening the check:
+
+- the key set is cached per project for 5 minutes;
+- the key fetch is retried once before failing;
+- keys already fetched for the project keep verifying for up to 24 hours while
+  the provider is unreachable (they are public signing keys: a rotated-out key
+  still fails signature verification, and the window stops that state lasting
+  forever).
+
+A request answered with 503 never sets `verifiedUserId`, so no private read or
+write happens on that path. The failure reason is logged (`User identity
+rejected` / `User identity unavailable`) with the request path and id; the token
+itself is never logged. `test-user-isolation` asserts all of the above.
 
 ## Required deployment / frontend work
 
