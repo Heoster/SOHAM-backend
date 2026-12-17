@@ -39,5 +39,14 @@ export function buildNewsEvidence(query: string, results: SearchResult[], now = 
       return `[${index + 1}] ${compact(article.title, 100)} (${label})\n${compact(article.snippet || '', 70)}\nSource: ${article.url.length <= 100 ? article.url : new URL(article.url).hostname.slice(0, 45)}`;
     }).join('\n\n') : 'No relevant, sufficiently recent reports were returned. Explain this limitation without inventing headlines.',
     sources: articles.map(article => ({ title: article.title, url: article.url })),
+    // Same articles, structured — the news widget needs the date to say "2h ago"
+    // instead of showing a bare link. Unknown dates stay absent on purpose.
+    articles: articles.map(article => ({
+      title: article.title,
+      url: article.url,
+      ...(Number.isFinite(Date.parse(article.publishedAt || ''))
+        ? { publishedAt: new Date(Date.parse(article.publishedAt as string)).toISOString() }
+        : {}),
+    })),
   };
 }

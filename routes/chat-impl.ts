@@ -18,6 +18,7 @@ import { buildSohamPromptContext, persistSohamMemory, extractLongTermMemoriesAsy
 import { getIntentDetector } from '../core/intent-detector';
 import { planToolCalls, isSohamAgentDisabled } from '../core/soham-agent';
 import { completeAnswerWithChart } from '../core/answer-completion';
+import { buildNewsDigest } from '../core/news-digest';
 import { collectResearchSources, runToolByName } from '../tools/agent-tools';
 import { stripInjectedContext } from '../utils/clean-message';
 import { getSOHAMPipeline } from '../image/soham-image-pipeline';
@@ -270,6 +271,9 @@ export async function chatHandler(req: Request, res: Response): Promise<void> {
       }
     }
 
+    // Headline cards for a news answer — same payload as the SSE `news` event.
+    const newsDigest = buildNewsDigest(agentContext.toolsUsed);
+
     res.json({
       success: true,
       content: responseText,
@@ -279,6 +283,7 @@ export async function chatHandler(req: Request, res: Response): Promise<void> {
       ...(mixedChart ? { imageUrl: mixedChart.imageDataUri, imageProvider: 'soham-chart' } : {}),
       ...(mixedImage ? { imageUrl: mixedImage.url, imageProvider: mixedImage.provider } : {}),
       sources: researchSources,
+      ...(newsDigest ? { news: newsDigest } : {}),
       agentPlannedBy: agentContext.agentPlannedBy,
       agentTools: agentContext.agentTools,
       currentDateTime: agentContext.currentDateTime,

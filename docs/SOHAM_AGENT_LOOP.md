@@ -96,12 +96,20 @@ asserts manifest ↔ runner parity forever.
 
 ## SSE events (chat-stream)
 
-`status` → `token`* (+ `image`? `play`? `sources`?) → `tools`? → `done` | `error`.
+`status` → `token`* (+ `image`? `play`? `sources`? `news`?) → `tools`? → `done` | `error`.
 
 - **`sources`** (new) — `{ type:'sources', sources:[{title,url,tool}] }`:
   research URLs from every tool result, deduped by URL, http(s)-only,
   tool-tagged, capped at 12. Emitted once, after context settles, before
   tokens. UI contract: `docs/UI_CHANGES_REQUIRED.md` §A.1/§B.6.
+- **`news`** — `{ type:'news', news:{ query, fetchedAt, items:[{title,url,publisher,publishedAt}] } }`:
+  the headline cards for a news answer, from `core/news-digest.ts`. Built from
+  the structured articles `news_search` already ranks (dated, publisher from the
+  host, deduped by URL, capped at 6, http(s) only); a turn with no dated
+  headlines emits no event rather than an empty panel. Its own event, not folded
+  into `sources`, so the client can render cards where links are not enough.
+  The JSON route carries the same object as `news`. UI side:
+  `ui/src/lib/chat-news.ts` + `ui/docs/CHAT_WIDGETS.md`.
 - **`done`** now also carries `agentTools` (string[]) and `agentPlannedBy`
   (`model`|`fallback`).
 - The JSON route returns flattened `sources` + `agentPlannedBy` + `agentTools`
@@ -109,7 +117,7 @@ asserts manifest ↔ runner parity forever.
 
 ## Observability
 
-`SohamContextResult` now carries `agentPlannedBy` (`model` | `fallback`),
+`SohamContextResult` carries `agentPlannedBy` (`model` | `fallback`),
 `agentTools` (chosen tools) and `agentMemoryExtract`. Chat logs
 `[Agent] …` on planner failure; SSE `status` shows the tools in use; tool
 outputs injected into the prompt carry verified-real markers where relevant

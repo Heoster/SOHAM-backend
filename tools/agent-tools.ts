@@ -33,6 +33,11 @@ export interface SohamToolResult {
   ok: boolean;
   output: string;
   sources?: Array<{ title: string; url: string }>;
+  /**
+   * Structured headlines behind a news answer (title, link, publication time).
+   * `sources` stays the flat citation list; this is what a news widget renders.
+   */
+  articles?: Array<{ title: string; url: string; publishedAt?: string }>;
   /** URL the client should open (watch URL — or search URL on failure) */
   openUrl?: string;
   /** Iframe-friendly embed URL for the chat page */

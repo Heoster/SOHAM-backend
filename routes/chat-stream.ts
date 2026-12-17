@@ -28,6 +28,7 @@ import {
 import { getIntentDetector } from '../core/intent-detector';
 import { planToolCalls, isSohamAgentDisabled } from '../core/soham-agent';
 import { chartCompletionSuffix, completeAnswerWithChart } from '../core/answer-completion';
+import { buildNewsDigest } from '../core/news-digest';
 import { collectResearchSources, runToolByName } from '../tools/agent-tools';
 import { getSOHAMPipeline } from '../image/soham-image-pipeline';
 import { buildSystemPrompt } from './system-prompt';
@@ -258,6 +259,17 @@ export async function chatStreamHandler(req: Request, res: Response): Promise<vo
     const researchSources = collectResearchSources(agentContext.toolsUsed);
     if (researchSources.length > 0) {
       sseWrite(res, { type: 'sources', sources: researchSources });
+    }
+
+    /*
+     * Headline cards. Sent as its own event — not folded into `sources` — so the
+     * UI can render a news panel (publisher, relative time, link) without
+     * guessing which of the citations are articles, and so a message whose news
+     * came from a tool without `articles` still has clean citations.
+     */
+    const newsDigest = buildNewsDigest(agentContext.toolsUsed);
+    if (newsDigest) {
+      sseWrite(res, { type: 'news', news: newsDigest });
     }
 
     // ── Routing ──────────────────────────────────────────────────────────────

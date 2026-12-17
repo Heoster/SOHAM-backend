@@ -1,5 +1,6 @@
 import assert from 'assert';
 import { rankNewsEvidence, buildNewsEvidence } from '../tools/news-evidence';
+import { buildNewsDigest, MAX_NEWS_ITEMS } from '../core/news-digest';
 import type { SearchResult } from '../tools/search-engine';
 import { executeAgentPlan } from '../core/soham-agent';
 import { stripInjectedContext } from '../utils/clean-message';
@@ -60,6 +61,51 @@ async function main() {
   assert.equal(hideUnsafePublicEntry({ question: polluted, content: stableAnswer }), true);
   assert.equal(hideUnsafePublicEntry({ question, content: stableAnswer, source: 'soham-test' }), true);
   assert.equal(hideUnsafePublicEntry({ question: stableQuestion, content: stableAnswer, source: 'curated' }), false);
-  console.log('News evidence packing, relevance, privacy and public-learning checks passed');
+  // ── News digest: the structured payload the news widget renders ──────────
+  assert.equal(buildNewsDigest(null), null, 'no tools → no news payload');
+  assert.equal(buildNewsDigest([]), null, 'empty results → no news payload');
+
+  const digest = buildNewsDigest([
+    { tool: 'news_search', query: question, ok: true, output: 'x', articles: [
+      { title: 'Parliament passes the bill', url: 'https://www.thehindu.com/news/bill', publishedAt: '2026-11-26T07:00:00Z' },
+      { title: 'Crop estimate revised', url: 'https://indianexpress.com/article/crops', publishedAt: '2026-11-24T00:00:00Z' },
+      { title: 'No date given', url: 'https://example.com/undated' },
+    ] },
+    { tool: 'web_search', query: question, ok: true, output: 'y', sources: [
+      { title: 'Parliament passes the bill (mirror)', url: 'https://www.thehindu.com/news/bill/' },
+    ], articles: [
+      { title: 'Filler story', url: 'https://example.com/filler', publishedAt: '2099-01-01T00:00:00Z' },
+    ] },
+  ], { now });
+  assert.ok(digest);
+  assert.equal(digest.query, question);
+  assert.equal(digest.items.length, 4, 'duplicate URL dropped, rest kept');
+  assert.equal(digest.items[0].title, 'Parliament passes the bill', 'newest first');
+  assert.equal(digest.items[0].publisher, 'thehindu.com', 'publisher from host');
+  assert.equal(digest.items[2].publishedAt, undefined, 'an implausible future date is not trusted');
+  assert.equal(digest.items.every(item => /^https?:\/\//.test(item.url)), true);
+  assert.equal(Number.isFinite(digest.items[0].publishedAt), true);
+
+  const capped = buildNewsDigest([
+    { tool: 'news_search', query: 'q', ok: true, output: 'x', articles: Array.from({ length: 10 }, (_, i) => ({ title: `Headline ${i}`, url: `https://example.com/${i}` })) },
+  ], { now });
+  assert.equal(capped?.items.length, MAX_NEWS_ITEMS, 'digest capped');
+
+  // A result whose sources are all junk produces nothing rather than broken cards.
+  const junk = buildNewsDigest([
+    { tool: 'news_search', query: 'q', ok: true, output: 'x', sources: [
+      { title: 'Bad scheme', url: 'javascript:alert(1)' },
+      { title: 'Bad port', url: 'not a url' },
+    ] },
+  ], { now });
+  assert.equal(junk, null, 'non-http sources never become cards');
+
+  // Tools that are not news producers are ignored even when they carry sources.
+  const notNews = buildNewsDigest([
+    { tool: 'translate', query: 'q', ok: true, output: 'x', sources: [{ title: 'nope', url: 'https://example.com/x' }] },
+  ], { now });
+  assert.equal(notNews, null, 'a translation is not a headline');
+
+  console.log('News evidence packing, relevance, privacy, digest and public-learning checks passed');
 }
 main().catch(error => { console.error(error); process.exitCode = 1; }).finally(() => { process.env = env; service.storeKnowledge = store; });
