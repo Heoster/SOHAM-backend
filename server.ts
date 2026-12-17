@@ -64,6 +64,7 @@ import { generateImageCFHandler, generateImageCFHealthHandler } from './routes/i
 import { ttsHandler } from './routes/voice/tts';
 import { transcribeHandler } from './routes/voice/transcribe';
 import { extractMemoriesHandler } from './routes/memory/extract';
+import { extractDeviceMemoriesHandler } from './routes/memory/device-extract';
 import { getProfileHandler, upsertProfileHandler, deleteProfileHandler } from './routes/memory/profile';
 import {
   storeKnowledgeHandler,
@@ -269,6 +270,13 @@ app.post('/api/voice/transcribe', withTimeout(transcribeHandler, 60_000));
 
 // ── Memory ────────────────────────────────────────────────────────────────────
 app.post('/api/memory/extract',                extractMemoriesHandler);
+/*
+ * Device memory: memory for a browser the backend cannot verify. Extracts and
+ * returns; stores nothing, anywhere (see routes/memory/device-extract.ts).
+ * Deliberately outside /api/memory — that prefix refuses unauthenticated
+ * callers, and this route reads no owner-scoped data.
+ */
+app.post('/api/device/memory/extract',         withTimeout(extractDeviceMemoriesHandler, 30_000));
 app.get('/api/memory/profile/:userId',         getProfileHandler);
 app.post('/api/memory/profile/:userId',        upsertProfileHandler);
 app.delete('/api/memory/profile/:userId',      deleteProfileHandler);
@@ -294,7 +302,7 @@ const knownPaths = new Set([
   '/api/ai/joke', '/api/ai/dictionary', '/api/ai/fact-check',
   '/api/image/generate', '/api/image/generate-cf',
   '/api/voice/tts', '/api/voice/transcribe',
-  '/api/memory/extract', '/api/memory/knowledge',
+  '/api/memory/extract', '/api/device/memory/extract', '/api/memory/knowledge',
   '/api/memory/knowledge/search', '/api/memory/knowledge/correction',
   '/api/memory/knowledge/suggestion',
   '/api/documents', '/api/documents/upload', '/api/documents/:id',

@@ -384,6 +384,7 @@ const ALL_ENDPOINTS: EndpointHealth[] = [
   { method: 'POST', path: '/api/voice/transcribe',    category: 'voice',    status: 'registered', description: 'Browser speech recognition fallback; provider STT disabled' },
   // Memory
   { method: 'POST', path: '/api/memory/extract',      category: 'memory',   status: 'registered', description: 'Extract and store memories from conversation' },
+  { method: 'POST', path: '/api/device/memory/extract', category: 'memory', status: 'registered', description: 'Extract memories for on-device storage; stores nothing server-side' },
   { method: 'GET', path: '/api/memory/profile/:userId', category: 'memory', status: 'registered', description: 'Read user profile memory' },
   { method: 'POST', path: '/api/memory/profile/:userId', category: 'memory', status: 'registered', description: 'Create or update user profile memory' },
   { method: 'DELETE', path: '/api/memory/profile/:userId', category: 'memory', status: 'registered', description: 'Delete user profile memory' },

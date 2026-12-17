@@ -121,6 +121,33 @@ export class MemoryExtractionService {
   }
 
   /**
+   * Extract memory candidates **without storing anything**.
+   *
+   * Exists for the anonymous / unverified case. The backend cannot scope memory
+   * to a user it cannot verify, and it must not write one to shared storage
+   * either — so a browser with no identity gets the extraction back and keeps it
+   * on its own device (`ui/src/lib/device-memory.ts`). Nothing here touches
+   * `memorySystem` or the profile service: no Supabase row, no embedding, no
+   * profile merge, no analytics about who asked.
+   */
+  async extractOnly(context: { userMessage: string; assistantResponse: string }): Promise<ExtractedMemories> {
+    try {
+      const conversationText = `User: ${context.userMessage}\nAssistant: ${context.assistantResponse}`;
+      const memories = await this.extractMemoriesWithConfiguredProvider(conversationText);
+      return {
+        count: memories.length,
+        memories: memories.map(memory => ({
+          content: memory,
+          category: this.classifyMemory(memory).toLowerCase(),
+        })),
+      };
+    } catch (error) {
+      console.error('[Memory Extraction] Device-only extraction failed:', error);
+      return { count: 0, memories: [] };
+    }
+  }
+
+  /**
    * Extract structured profile facts (name, age, location, likes, dislikes…)
    * from a conversation using an LLM or rule-based fallback.
    */

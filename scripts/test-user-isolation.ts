@@ -18,6 +18,7 @@ import {
 import { getProfileHandler, upsertProfileHandler, deleteProfileHandler } from '../routes/memory/profile';
 import { listDocumentsHandler, getDocumentHandler, deleteDocumentHandler } from '../routes/documents';
 import { extractMemoriesHandler } from '../routes/memory/extract';
+import { extractDeviceMemoriesHandler } from '../routes/memory/device-extract';
 import { MemoryExtractionService } from '../memory/memory-extraction-service';
 import { searchKnowledgeHandler } from '../routes/memory/knowledge';
 import { queryRagEntries } from '../memory/enhanced-rag';
@@ -43,6 +44,7 @@ app.get('/api/memory/profile/:userId', getProfileHandler);
 app.post('/api/memory/profile/:userId', upsertProfileHandler);
 app.delete('/api/memory/profile/:userId', deleteProfileHandler);
 app.post('/api/memory/extract', extractMemoriesHandler);
+app.post('/api/device/memory/extract', extractDeviceMemoriesHandler);
 app.post('/api/memory/knowledge/search', searchKnowledgeHandler);
 app.get('/api/documents', listDocumentsHandler);
 app.get('/api/documents/:id', getDocumentHandler);
@@ -139,6 +141,72 @@ async function main() {
   } finally {
     MemoryExtractionService.prototype.extractAndStoreDetailed = originalDetailed;
   }
+
+  /*
+   * Device memory — the anonymous half.
+   *
+   * A browser the backend cannot verify has no owner, so it must be able to get
+   * memory *without* the backend keeping any: extract, return, store nothing.
+   * These assertions pin the two failure modes that would matter — the route
+   * writing to shared storage, and the route honouring a claimed owner.
+   */
+  const originalExtractOnly = MemoryExtractionService.prototype.extractOnly;
+  const originalStore = MemoryExtractionService.prototype.extractAndStoreDetailed;
+  let deviceContext: any;
+  let storeCalls = 0;
+  MemoryExtractionService.prototype.extractOnly = async function (context: any) {
+    deviceContext = context;
+    return { count: 1, memories: [{ content: 'prefers chai', category: 'preference' }] };
+  };
+  MemoryExtractionService.prototype.extractAndStoreDetailed = async function () {
+    storeCalls += 1;
+    throw new Error('the device route must never store');
+  };
+  try {
+    const device = await request('/device/memory/extract', undefined, { userMessage: 'I like chai', assistantResponse: 'Noted.' });
+    assert.equal(device.status, 200, 'device extraction needs no identity');
+    const deviceBody = await device.json() as any;
+    assert.equal(deviceBody.stored, false, 'the response must say nothing was stored');
+    assert.equal(deviceBody.scope, 'device');
+    assert.deepEqual(deviceBody.memories, [{ content: 'prefers chai', category: 'preference' }]);
+    assert.equal(storeCalls, 0, 'nothing may reach shared storage');
+    assert.equal(deviceContext.userId, undefined, 'no owner is passed to an extraction that stores nothing');
+
+    /*
+     * A claim with no token is refused by the identity middleware, exactly as on
+     * every other route — this endpoint does not relax that. With a verified
+     * token the claim is accepted and then ignored: the route never scopes to a
+     * user, and still stores nothing.
+     */
+    assert.equal((await request('/device/memory/extract', undefined, { userId: 'user-a', userMessage: 'x', assistantResponse: 'y' })).status, 401);
+    const verified = await request('/device/memory/extract', 'signed-a', { userId: 'user-a', userMessage: 'x', assistantResponse: 'y' });
+    assert.equal(verified.status, 200);
+    const verifiedBody = await verified.json() as any;
+    assert.equal(verifiedBody.stored, false, 'a verified caller still stores nothing here');
+    assert.equal(verifiedBody.scope, 'device');
+    assert.equal(storeCalls, 0);
+
+    // The documented alias keeps working here too.
+    const alias = await request('/device/memory/extract', undefined, { userMessage: 'x', assistantMessage: 'y' });
+    assert.equal(alias.status, 200);
+    assert.equal(deviceContext.assistantResponse, 'y');
+
+    // Nothing to extract from is a 400, not an empty "success".
+    assert.equal((await request('/device/memory/extract', undefined, { userMessage: 'x' })).status, 400);
+
+    // Ops kill-switch.
+    process.env.SOHAM_DEVICE_MEMORY_DISABLED = '1';
+    const disabled = await request('/device/memory/extract', undefined, { userMessage: 'x', assistantResponse: 'y' });
+    assert.equal(disabled.status, 200);
+    assert.equal((await disabled.json() as any).extracted, 0);
+    delete process.env.SOHAM_DEVICE_MEMORY_DISABLED;
+  } finally {
+    MemoryExtractionService.prototype.extractOnly = originalExtractOnly;
+    MemoryExtractionService.prototype.extractAndStoreDetailed = originalStore;
+  }
+
+  // The private route is unchanged: anonymous callers are still refused there.
+  assert.equal((await request('/memory/extract', undefined, { userMessage: 'x', assistantResponse: 'y' })).status, 401);
   assert.equal(backendCalls, 0);
 
   // Use actual RSA signatures; a decoded userId alone must never authenticate.

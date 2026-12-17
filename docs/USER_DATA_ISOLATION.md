@@ -93,6 +93,27 @@ visitors. `persistSohamMemory` and the memory extractor return early without a
 asserts that a degraded `/chat/stream` call gets no stored history, reports the
 `identity` layer, and persists nothing for a user.
 
+## Device memory for unverified visitors
+
+`POST /api/device/memory/extract` exists because "we cannot verify you" must not
+become "we forget you" — and must not become "we quietly keep a profile either".
+
+- **No identity required, no identity used.** The route is outside `/api/memory`
+  on purpose: that prefix correctly refuses unauthenticated callers, and it is
+  not weakened for this. A `userId` in the body is ignored; a claim sent with no
+  token is still refused by `userIdentityMiddleware`.
+- **Nothing is stored, for anyone.** The handler calls
+  `MemoryExtractionService.extractOnly()` (extract + classify only) and returns
+  the candidates. There is no `storeMemory`, no profile merge, no embedding and
+  no row — the browser keeps them in IndexedDB on that device.
+- **The response says so**: `{ success, scope: 'device', stored: false, extracted, memories }`.
+- **Bounded input**: both fields are trimmed and capped at 8 000 characters; the
+  response carries `Cache-Control: no-store`.
+- **Kill switch**: `SOHAM_DEVICE_MEMORY_DISABLED=1` returns an empty result.
+
+Asserted in `npm run test:user-isolation` (no storage call, no scoping, claim
+without token still 401, verified caller still stores nothing, kill switch).
+
 ## Required deployment / frontend work
 
 1. Confirm the real production Supabase project and audit access logs. The project
